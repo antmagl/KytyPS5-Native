@@ -23,6 +23,7 @@
 
 #if !defined(_WIN32)
 #include <fcntl.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
@@ -55,9 +56,25 @@ struct PkgStats {
 	std::atomic<uint64_t> spans_decoded {0};
 	std::atomic<uint64_t> decoded_bytes {0};
 	std::atomic<uint64_t> decode_ns {0};
+	std::atomic<uint64_t> cpu_ns {0};
+	std::atomic<uint64_t> io_ns {0};
 	std::atomic<uint64_t> wait_ns {0};
+	std::atomic<uint64_t> copy_ns {0};
+	std::atomic<uint64_t> lock_ns {0};
+	std::atomic<uint64_t> minflt {0};
+	std::atomic<uint64_t> majflt {0};
+	std::atomic<uint64_t> nvcsw {0};
+	std::atomic<uint64_t> nivcsw {0};
 	std::atomic<uint64_t> outer_reads {0};
 	std::atomic<uint64_t> outer_bytes {0};
+	std::atomic<uint64_t> cache_bytes {0};
+	std::atomic<uint64_t> wait_calls {0};
+	std::atomic<uint64_t> req_le_4k {0};
+	std::atomic<uint64_t> req_le_16k {0};
+	std::atomic<uint64_t> req_le_64k {0};
+	std::atomic<uint64_t> req_le_128k {0};
+	std::atomic<uint64_t> req_le_256k {0};
+	std::atomic<uint64_t> req_gt_256k {0};
 	std::atomic<int64_t>  last_print_ms {0};
 };
 
@@ -66,14 +83,301 @@ PkgStats& Stats() {
 	return *s;
 }
 
+// ---- per-file diagnostics and optional slow-read trace ----
+//
+// KYTY_PKG_STATS=1 prints [pkg-stats] periodic/exit lines and [pkg-files]
+// lines (top files every 5 s, all files with calls at exit).
+// KYTY_PKG_TRACE_MS=<ms> prints one [pkg-slow] line for every PkgArchive::Read
+// call whose wall time reaches the threshold. Both are diagnostics only and do
+// not change decode behavior.
+constexpr uint32_t kMaxFileStatsPrint = 12;
+constexpr uint32_t kDefaultSlowTraceMax = 20000;
+
+struct PkgFileStat {
+	std::string           path;
+	std::atomic<uint64_t> calls {0};
+	std::atomic<uint64_t> req_bytes {0};
+	std::atomic<uint64_t> wall_ns {0};
+	std::atomic<uint64_t> cpu_ns {0};
+	std::atomic<uint64_t> decode_ns {0};
+	std::atomic<uint64_t> decode_cpu_ns {0};
+	std::atomic<uint64_t> io_ns {0};
+	std::atomic<uint64_t> wait_ns {0};
+	std::atomic<uint64_t> copy_ns {0};
+	std::atomic<uint64_t> lock_ns {0};
+	std::atomic<uint64_t> minflt {0};
+	std::atomic<uint64_t> majflt {0};
+	std::atomic<uint64_t> nvcsw {0};
+	std::atomic<uint64_t> nivcsw {0};
+	std::atomic<uint64_t> spans {0};
+	std::atomic<uint64_t> cache_hits {0};
+	std::atomic<uint64_t> cache_misses {0};
+	std::atomic<uint64_t> max_wall_ns {0};
+	std::atomic<uint64_t> max_offset {0};
+	std::atomic<uint32_t> max_size {0};
+	std::atomic<uint32_t> max_result {0};
+};
+
+struct PkgFileStatRegistry {
+	std::mutex                                mutex;
+	std::vector<std::unique_ptr<PkgFileStat>> entries;
+
+	PkgFileStat* Add(const std::string& path) {
+		std::lock_guard lock(mutex);
+		auto stat      = std::make_unique<PkgFileStat>();
+		stat->path     = path;
+		PkgFileStat* r = stat.get();
+		entries.push_back(std::move(stat));
+		return r;
+	}
+};
+
+PkgFileStatRegistry& FileStatRegistry() {
+	static auto* registry = new PkgFileStatRegistry();
+	return *registry;
+}
+
+PkgFileStat* RegisterPkgFileStat(const std::string& path) {
+	return FileStatRegistry().Add(path);
+}
+
+struct CallTrace {
+	uint64_t decode_ns {0};
+	uint64_t decode_cpu_ns {0};
+	uint64_t io_ns {0};
+	uint64_t wait_ns {0};
+	uint64_t copy_ns {0};
+	uint64_t lock_ns {0};
+	uint64_t minflt {0};
+	uint64_t majflt {0};
+	uint64_t nvcsw {0};
+	uint64_t nivcsw {0};
+	uint64_t spans {0};
+	uint64_t cache_hits {0};
+	uint64_t cache_misses {0};
+};
+
+struct ThreadUsage {
+	uint64_t minflt {0};
+	uint64_t majflt {0};
+	uint64_t nvcsw {0};
+	uint64_t nivcsw {0};
+};
+
+ThreadUsage ReadThreadUsage() {
+	ThreadUsage u;
+#if defined(__linux__)
+	struct rusage ru {};
+	if (getrusage(RUSAGE_THREAD, &ru) == 0) {
+		u.minflt = static_cast<uint64_t>(std::max<long>(0, ru.ru_minflt));
+		u.majflt = static_cast<uint64_t>(std::max<long>(0, ru.ru_majflt));
+		u.nvcsw  = static_cast<uint64_t>(std::max<long>(0, ru.ru_nvcsw));
+		u.nivcsw = static_cast<uint64_t>(std::max<long>(0, ru.ru_nivcsw));
+	}
+#endif
+	return u;
+}
+
+thread_local CallTrace* g_call_trace = nullptr;
+
+inline void NoteCallDecode(uint64_t wall_ns, uint64_t cpu_ns) {
+	if (g_call_trace != nullptr) {
+		g_call_trace->decode_ns += wall_ns;
+		g_call_trace->decode_cpu_ns += cpu_ns;
+	}
+}
+inline void NoteCallIo(uint64_t ns) {
+	if (g_call_trace != nullptr) {
+		g_call_trace->io_ns += ns;
+	}
+}
+inline void NoteCallWait(uint64_t ns) {
+	if (g_call_trace != nullptr) {
+		g_call_trace->wait_ns += ns;
+	}
+}
+inline void NoteCallCopy(uint64_t ns) {
+	if (g_call_trace != nullptr) {
+		g_call_trace->copy_ns += ns;
+	}
+}
+inline void NoteCallLock(uint64_t ns) {
+	if (g_call_trace != nullptr) {
+		g_call_trace->lock_ns += ns;
+	}
+}
+inline void NoteCallSpans(uint64_t n) {
+	if (g_call_trace != nullptr) {
+		g_call_trace->spans += n;
+	}
+}
+inline void NoteCallCacheHit() {
+	if (g_call_trace != nullptr) {
+		g_call_trace->cache_hits++;
+	}
+}
+inline void NoteCallCacheMiss() {
+	if (g_call_trace != nullptr) {
+		g_call_trace->cache_misses++;
+	}
+}
+
+double PkgTraceThresholdMs() {
+	static const double ms = [] {
+		const char* v = std::getenv("KYTY_PKG_TRACE_MS");
+		if (v == nullptr || *v == '\0') {
+			return 0.0;
+		}
+		char* end = nullptr;
+		const double parsed = std::strtod(v, &end);
+		if (end == v || parsed <= 0.0) {
+			return 0.0;
+		}
+		return parsed;
+	}();
+	return ms;
+}
+
+uint32_t PkgTraceMax() {
+	static const uint32_t max_lines = [] {
+		const char* v = std::getenv("KYTY_PKG_TRACE_MAX");
+		long n = kDefaultSlowTraceMax;
+		if (v != nullptr && *v != '\0') {
+			char* end = nullptr;
+			const long parsed = std::strtol(v, &end, 10);
+			if (end != v && parsed > 0 && parsed <= 1000000) {
+				n = parsed;
+			}
+		}
+		return static_cast<uint32_t>(n);
+	}();
+	return max_lines;
+}
+
+void PrintPkgFileStats(const char* where) {
+	auto& registry = FileStatRegistry();
+	std::vector<PkgFileStat*> rows;
+	{
+		std::lock_guard lock(registry.mutex);
+		for (auto& entry : registry.entries) {
+			if (entry->calls.load(std::memory_order_relaxed) != 0) {
+				rows.push_back(entry.get());
+			}
+		}
+	}
+	if (rows.empty()) {
+		return;
+	}
+	std::sort(rows.begin(), rows.end(), [](const PkgFileStat* a, const PkgFileStat* b) {
+		return a->wall_ns.load(std::memory_order_relaxed) > b->wall_ns.load(std::memory_order_relaxed);
+	});
+	const bool exit_all = std::strcmp(where, "exit") == 0;
+	const size_t limit = exit_all ? rows.size() : std::min<size_t>(rows.size(), kMaxFileStatsPrint);
+	for (size_t i = 0; i < limit; i++) {
+		auto* f = rows[i];
+		const uint64_t calls = f->calls.load(std::memory_order_relaxed);
+		const uint64_t req = f->req_bytes.load(std::memory_order_relaxed);
+		const uint64_t wall = f->wall_ns.load(std::memory_order_relaxed);
+		const uint64_t cpu = f->cpu_ns.load(std::memory_order_relaxed);
+		const uint64_t dec = f->decode_ns.load(std::memory_order_relaxed);
+		const uint64_t dcp = f->decode_cpu_ns.load(std::memory_order_relaxed);
+		const uint64_t io = f->io_ns.load(std::memory_order_relaxed);
+		const uint64_t wait = f->wait_ns.load(std::memory_order_relaxed);
+		const uint64_t copy = f->copy_ns.load(std::memory_order_relaxed);
+		const uint64_t lock = f->lock_ns.load(std::memory_order_relaxed);
+		const uint64_t minflt = f->minflt.load(std::memory_order_relaxed);
+		const uint64_t majflt = f->majflt.load(std::memory_order_relaxed);
+		const uint64_t nvcsw = f->nvcsw.load(std::memory_order_relaxed);
+		const uint64_t nivcsw = f->nivcsw.load(std::memory_order_relaxed);
+		const uint64_t spans = f->spans.load(std::memory_order_relaxed);
+		const uint64_t hits = f->cache_hits.load(std::memory_order_relaxed);
+		const uint64_t misses = f->cache_misses.load(std::memory_order_relaxed);
+		const uint64_t max_wall = f->max_wall_ns.load(std::memory_order_relaxed);
+		std::fprintf(stderr,
+		             "[pkg-files] %s calls=%llu req_mb=%.2f wall_ms=%.1f cpu_ms=%.1f decode_ms=%.1f decode_cpu_ms=%.1f "
+		             "io_ms=%.1f wait_ms=%.1f copy_ms=%.1f lock_ms=%.1f minflt=%llu majflt=%llu nvcsw=%llu nivcsw=%llu "
+		             "avg_ms=%.3f max_ms=%.2f max_off=0x%llx max_req_kb=%.1f "
+		             "spans=%llu hits=%llu misses=%llu path=%s\n",
+		             where, static_cast<unsigned long long>(calls),
+		             static_cast<double>(req) / 1.0e6,
+		             static_cast<double>(wall) / 1.0e6, static_cast<double>(cpu) / 1.0e6,
+		             static_cast<double>(dec) / 1.0e6, static_cast<double>(dcp) / 1.0e6,
+		             static_cast<double>(io) / 1.0e6, static_cast<double>(wait) / 1.0e6,
+		             static_cast<double>(copy) / 1.0e6, static_cast<double>(lock) / 1.0e6,
+		             static_cast<unsigned long long>(minflt), static_cast<unsigned long long>(majflt),
+		             static_cast<unsigned long long>(nvcsw), static_cast<unsigned long long>(nivcsw),
+		             calls != 0 ? static_cast<double>(wall) / static_cast<double>(calls) / 1.0e6 : 0.0,
+		             static_cast<double>(max_wall) / 1.0e6,
+		             static_cast<unsigned long long>(f->max_offset.load(std::memory_order_relaxed)),
+		             static_cast<double>(f->max_size.load(std::memory_order_relaxed)) / 1024.0,
+		             static_cast<unsigned long long>(spans),
+		             static_cast<unsigned long long>(hits),
+		             static_cast<unsigned long long>(misses), f->path.c_str());
+	}
+	std::fflush(stderr);
+}
+
+void PrintSlowRead(const std::string& path, uint64_t id, uint64_t offset, uint32_t size,
+                   uint32_t result, uint64_t wall_ns, uint64_t cpu_ns,
+                   const CallTrace& trace) {
+	static std::mutex             trace_mutex;
+	static std::atomic<uint32_t>  trace_lines {0};
+	static std::atomic<bool>      cap_logged {false};
+	const uint32_t line = trace_lines.fetch_add(1, std::memory_order_relaxed);
+	const uint32_t max_lines = PkgTraceMax();
+	if (line >= max_lines) {
+		if (!cap_logged.exchange(true)) {
+			std::lock_guard lock(trace_mutex);
+			std::fprintf(stderr, "[pkg-slow] trace limit %u reached; further slow calls suppressed (KYTY_PKG_TRACE_MAX)\n",
+			             max_lines);
+			std::fflush(stderr);
+		}
+		return;
+	}
+	const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+	                        std::chrono::steady_clock::now().time_since_epoch())
+	                        .count();
+	std::lock_guard lock(trace_mutex);
+	std::fprintf(stderr,
+	             "[pkg-slow] %lld ms id=%llu off=0x%llx size=%u got=%u wall=%.3fms cpu=%.3fms decode=%.3fms "
+	             "decode_cpu=%.3fms io=%.3fms wait=%.3fms copy=%.3fms lock=%.3fms minflt=%llu majflt=%llu "
+	             "nvcsw=%llu nivcsw=%llu spans=%llu hits=%llu misses=%llu path=%s\n",
+	             static_cast<long long>(now_ms), static_cast<unsigned long long>(id),
+	             static_cast<unsigned long long>(offset), size, result,
+	             static_cast<double>(wall_ns) / 1.0e6, static_cast<double>(cpu_ns) / 1.0e6,
+	             static_cast<double>(trace.decode_ns) / 1.0e6,
+	             static_cast<double>(trace.decode_cpu_ns) / 1.0e6,
+	             static_cast<double>(trace.io_ns) / 1.0e6,
+	             static_cast<double>(trace.wait_ns) / 1.0e6,
+	             static_cast<double>(trace.copy_ns) / 1.0e6,
+	             static_cast<double>(trace.lock_ns) / 1.0e6,
+	             static_cast<unsigned long long>(trace.minflt),
+	             static_cast<unsigned long long>(trace.majflt),
+	             static_cast<unsigned long long>(trace.nvcsw),
+	             static_cast<unsigned long long>(trace.nivcsw),
+	             static_cast<unsigned long long>(trace.spans),
+	             static_cast<unsigned long long>(trace.cache_hits),
+	             static_cast<unsigned long long>(trace.cache_misses), path.c_str());
+	std::fflush(stderr);
+}
+
 void PrintStats(const char* where) {
 	const auto& s = Stats();
 	const double decode_ms = static_cast<double>(s.decode_ns.load(std::memory_order_relaxed)) / 1.0e6;
+	const double cpu_ms    = static_cast<double>(s.cpu_ns.load(std::memory_order_relaxed)) / 1.0e6;
+	const double io_ms     = static_cast<double>(s.io_ns.load(std::memory_order_relaxed)) / 1.0e6;
 	const double wait_ms   = static_cast<double>(s.wait_ns.load(std::memory_order_relaxed)) / 1.0e6;
+	const double copy_ms   = static_cast<double>(s.copy_ns.load(std::memory_order_relaxed)) / 1.0e6;
+	const double lock_ms   = static_cast<double>(s.lock_ns.load(std::memory_order_relaxed)) / 1.0e6;
+	const double cache_mb  = static_cast<double>(s.cache_bytes.load(std::memory_order_relaxed)) /
+	                         (1024.0 * 1024.0);
 	std::fprintf(stderr,
 	             "[pkg-stats] %s read_calls=%llu read_bytes=%llu cache_hits=%llu "
 	             "cache_misses=%llu spans_decoded=%llu decoded_bytes=%llu decode_ms=%.1f "
-	             "wait_ms=%.1f outer_reads=%llu outer_bytes=%llu\n",
+	             "cpu_ms=%.1f io_ms=%.1f wait_ms=%.1f copy_ms=%.1f lock_ms=%.1f "
+	             "minflt=%llu majflt=%llu nvcsw=%llu nivcsw=%llu outer_reads=%llu outer_bytes=%llu "
+	             "cache_mb=%.0f wait_calls=%llu "
+	             "req_le4k=%llu req_le16k=%llu req_le64k=%llu req_le128k=%llu req_le256k=%llu req_gt256k=%llu\n",
 	             where,
 	             static_cast<unsigned long long>(s.read_calls.load(std::memory_order_relaxed)),
 	             static_cast<unsigned long long>(s.read_bytes.load(std::memory_order_relaxed)),
@@ -81,9 +385,21 @@ void PrintStats(const char* where) {
 	             static_cast<unsigned long long>(s.cache_misses.load(std::memory_order_relaxed)),
 	             static_cast<unsigned long long>(s.spans_decoded.load(std::memory_order_relaxed)),
 	             static_cast<unsigned long long>(s.decoded_bytes.load(std::memory_order_relaxed)),
-	             decode_ms, wait_ms,
+	             decode_ms, cpu_ms, io_ms, wait_ms, copy_ms, lock_ms,
+	             static_cast<unsigned long long>(s.minflt.load(std::memory_order_relaxed)),
+	             static_cast<unsigned long long>(s.majflt.load(std::memory_order_relaxed)),
+	             static_cast<unsigned long long>(s.nvcsw.load(std::memory_order_relaxed)),
+	             static_cast<unsigned long long>(s.nivcsw.load(std::memory_order_relaxed)),
 	             static_cast<unsigned long long>(s.outer_reads.load(std::memory_order_relaxed)),
-	             static_cast<unsigned long long>(s.outer_bytes.load(std::memory_order_relaxed)));
+	             static_cast<unsigned long long>(s.outer_bytes.load(std::memory_order_relaxed)),
+	             cache_mb,
+	             static_cast<unsigned long long>(s.wait_calls.load(std::memory_order_relaxed)),
+	             static_cast<unsigned long long>(s.req_le_4k.load(std::memory_order_relaxed)),
+	             static_cast<unsigned long long>(s.req_le_16k.load(std::memory_order_relaxed)),
+	             static_cast<unsigned long long>(s.req_le_64k.load(std::memory_order_relaxed)),
+	             static_cast<unsigned long long>(s.req_le_128k.load(std::memory_order_relaxed)),
+	             static_cast<unsigned long long>(s.req_le_256k.load(std::memory_order_relaxed)),
+	             static_cast<unsigned long long>(s.req_gt_256k.load(std::memory_order_relaxed)));
 	std::fflush(stderr);
 }
 
@@ -93,10 +409,52 @@ bool StatsEnabled() {
 		const bool  e = v != nullptr && v[0] == '1';
 		if (e) {
 			std::atexit([] { PrintStats("exit"); });
+			std::at_quick_exit([] { PrintStats("exit"); });
 		}
 		return e;
 	}();
 	return on;
+}
+
+bool TimingEnabled() {
+	static const bool on = [] {
+		const bool stats = StatsEnabled();
+		const bool trace = PkgTraceThresholdMs() > 0.0;
+		if (stats || trace) {
+			std::atexit([] { PrintPkgFileStats("exit"); });
+			std::at_quick_exit([] { PrintPkgFileStats("exit"); });
+		}
+		return stats || trace;
+	}();
+	return on;
+}
+
+// KYTY_PKG_REQUEST_TRACE=<file>: every PkgArchive::Read as a 24-byte record (offset, size, file id, ms since the first),
+// to be replayed against the same package by tools/pkg_replay.cpp. The file is written anew each run.
+void TraceRequest(uint64_t id, uint64_t offset, uint32_t size) {
+	static std::FILE* const file = [] {
+		const char* path = std::getenv("KYTY_PKG_REQUEST_TRACE");
+		std::FILE*  f    = path != nullptr && *path != '\0' ? std::fopen(path, "wb") : nullptr;
+		if (f != nullptr) {
+			std::setvbuf(f, nullptr, _IOFBF, 1u << 20u);
+		}
+		return f;
+	}();
+	if (file == nullptr) {
+		return;
+	}
+	static const auto flush = [] { std::fflush(file); };
+	static const int  once  = [] { return std::atexit(flush) + std::at_quick_exit(flush); }();
+	(void)once;
+	static const auto start = std::chrono::steady_clock::now();
+	const struct {
+		uint64_t offset;
+		uint32_t size, id, ms, zero;
+	} record {offset, size, static_cast<uint32_t>(id),
+	          static_cast<uint32_t>(
+	              std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count()),
+	          0};
+	std::fwrite(&record, sizeof(record), 1, file); // one record per call: stdio keeps them whole between threads
 }
 
 void StatsMaybePrint() {
@@ -113,7 +471,20 @@ void StatsMaybePrint() {
 	}
 	if (s.last_print_ms.compare_exchange_strong(last, now_ms)) {
 		PrintStats("periodic");
+		PrintPkgFileStats("periodic");
 	}
+}
+
+uint64_t ThreadCpuNowNs() {
+#if defined(__linux__)
+	struct timespec t {};
+	clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t);
+	return static_cast<uint64_t>(t.tv_sec) * 1000000000ull + static_cast<uint64_t>(t.tv_nsec);
+#else
+	return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+	                                 std::chrono::steady_clock::now().time_since_epoch())
+	                                 .count());
+#endif
 }
 
 size_t ParseCacheCapacity() {
@@ -472,6 +843,7 @@ struct PkgArchive::Impl {
 	std::unordered_map<std::string, NodeRef> nodes;
 	std::unordered_map<std::string, std::string> lower_paths;
 	std::vector<StoredFile> files;
+	std::vector<PkgFileStat*> file_stats;
 
 	struct CacheEntry {
 		uint32_t                                       index = 0;
@@ -489,9 +861,17 @@ struct PkgArchive::Impl {
 	size_t                                                         cache_capacity = ParseCacheCapacity();
 
 	bool ReadAt(uint64_t offset, void* dst, size_t size) {
-		if (StatsEnabled()) {
+		if (TimingEnabled()) {
 			Stats().outer_reads.fetch_add(1, std::memory_order_relaxed);
 			Stats().outer_bytes.fetch_add(size, std::memory_order_relaxed);
+			const auto t0 = std::chrono::steady_clock::now();
+			const bool ok = io.Read(offset, dst, size);
+			const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+			                    std::chrono::steady_clock::now() - t0)
+			                    .count();
+			Stats().io_ns.fetch_add(static_cast<uint64_t>(ns), std::memory_order_relaxed);
+			NoteCallIo(static_cast<uint64_t>(ns));
+			return ok;
 		}
 		return io.Read(offset, dst, size);
 	}
@@ -1029,22 +1409,32 @@ struct PkgArchive::Impl {
 	}
 
 	std::shared_ptr<const std::vector<uint8_t>> GetSpan(const NapsSpan& span) {
-		const bool stats = StatsEnabled();
+		const bool stats = TimingEnabled();
 		std::shared_ptr<Inflight> inf;
 		bool leader = false;
 		{
+			const auto lock_t0 = stats ? std::chrono::steady_clock::now()
+			                           : std::chrono::steady_clock::time_point {};
 			std::lock_guard lock(cache_mutex);
+			if (stats) {
+				NoteCallLock(static_cast<uint64_t>(
+				    std::chrono::duration_cast<std::chrono::nanoseconds>(
+				        std::chrono::steady_clock::now() - lock_t0)
+				        .count()));
+			}
 			auto it = cache_map.find(span.index);
 			if (it != cache_map.end()) {
 				cache_lru.splice(cache_lru.begin(), cache_lru, it->second);
 				auto data = cache_lru.front().data;
 				if (stats) {
 					Stats().cache_hits.fetch_add(1, std::memory_order_relaxed);
+					NoteCallCacheHit();
 				}
 				return data;
 			}
 			if (stats) {
 				Stats().cache_misses.fetch_add(1, std::memory_order_relaxed);
+				NoteCallCacheMiss();
 			}
 			auto iit = inflight.find(span.index);
 			if (iit != inflight.end()) {
@@ -1064,6 +1454,8 @@ struct PkgArchive::Impl {
 				                    std::chrono::steady_clock::now() - t0)
 				                    .count();
 				Stats().wait_ns.fetch_add(static_cast<uint64_t>(ns), std::memory_order_relaxed);
+				NoteCallWait(static_cast<uint64_t>(ns));
+				Stats().wait_calls.fetch_add(1, std::memory_order_relaxed);
 			}
 			return data;
 		}
@@ -1071,7 +1463,8 @@ struct PkgArchive::Impl {
 		auto data = std::make_shared<std::vector<uint8_t>>();
 		bool ok   = false;
 		{
-			const auto t0 = std::chrono::steady_clock::now();
+			const auto t0     = std::chrono::steady_clock::now();
+			const auto cpu_t0 = stats ? ThreadCpuNowNs() : 0;
 			std::vector<uint8_t> stored(span.compressed_length);
 			if (ReadOuterFile(pfs_image_file, span.compressed_offset, stored.data(),
 			                  stored.size())) {
@@ -1081,7 +1474,11 @@ struct PkgArchive::Impl {
 				const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
 				                    std::chrono::steady_clock::now() - t0)
 				                    .count();
+				const uint64_t cpu_ns = ThreadCpuNowNs() - cpu_t0;
 				Stats().decode_ns.fetch_add(static_cast<uint64_t>(ns), std::memory_order_relaxed);
+				Stats().cpu_ns.fetch_add(cpu_ns, std::memory_order_relaxed);
+				NoteCallDecode(static_cast<uint64_t>(ns), cpu_ns);
+				NoteCallSpans(1);
 				Stats().spans_decoded.fetch_add(1, std::memory_order_relaxed);
 				if (ok) {
 					Stats().decoded_bytes.fetch_add(data->size(), std::memory_order_relaxed);
@@ -1092,7 +1489,15 @@ struct PkgArchive::Impl {
 		std::shared_ptr<const std::vector<uint8_t>> result;
 		if (ok) {
 			result = data;
+			const auto lock_t0 = stats ? std::chrono::steady_clock::now()
+			                           : std::chrono::steady_clock::time_point {};
 			std::lock_guard lock(cache_mutex);
+			if (stats) {
+				NoteCallLock(static_cast<uint64_t>(
+				    std::chrono::duration_cast<std::chrono::nanoseconds>(
+				        std::chrono::steady_clock::now() - lock_t0)
+				        .count()));
+			}
 			if (!cache_map.contains(span.index)) {
 				cache_lru.push_front(CacheEntry {span.index, result});
 				cache_map[span.index] = cache_lru.begin();
@@ -1104,7 +1509,15 @@ struct PkgArchive::Impl {
 		}
 		inf->promise.set_value(result);
 		{
+			const auto lock_t0 = stats ? std::chrono::steady_clock::now()
+			                           : std::chrono::steady_clock::time_point {};
 			std::lock_guard lock(cache_mutex);
+			if (stats) {
+				NoteCallLock(static_cast<uint64_t>(
+				    std::chrono::duration_cast<std::chrono::nanoseconds>(
+				        std::chrono::steady_clock::now() - lock_t0)
+				        .count()));
+			}
 			inflight.erase(span.index);
 		}
 		return result;
@@ -1142,7 +1555,16 @@ struct PkgArchive::Impl {
 			}
 			const uint32_t in_span = static_cast<uint32_t>(offset - span.uncompressed_offset);
 			const uint32_t take = std::min<uint32_t>(size, span.uncompressed_length - in_span);
+			const bool copy_track = g_call_trace != nullptr;
+			const auto copy_t0 = copy_track ? std::chrono::steady_clock::now()
+			                                : std::chrono::steady_clock::time_point {};
 			std::memcpy(out, data->data() + in_span, take);
+			if (copy_track) {
+				NoteCallCopy(static_cast<uint64_t>(
+				    std::chrono::duration_cast<std::chrono::nanoseconds>(
+				        std::chrono::steady_clock::now() - copy_t0)
+				        .count()));
+			}
 			out += take;
 			offset += take;
 			size -= take;
@@ -1624,6 +2046,22 @@ std::unique_ptr<PkgArchive> PkgArchive::Open(const std::filesystem::path& path) 
 			std::fprintf(stderr, "[pkg] warning: CNT metadata not parsed\n");
 		}
 	}
+	if (TimingEnabled()) {
+		std::vector<std::string> paths(impl->files.size() + 1);
+		for (const auto& [node_path, node] : impl->nodes) {
+			if (node.is_file && node.id > 0 && node.id < paths.size()) {
+				paths[static_cast<size_t>(node.id)] = node_path;
+			}
+		}
+		impl->file_stats.assign(paths.size(), nullptr);
+		for (size_t i = 1; i < paths.size(); i++) {
+			if (paths[i].empty()) {
+				paths[i] = "file#" + std::to_string(i);
+			}
+			impl->file_stats[i] = RegisterPkgFileStat(paths[i]);
+		}
+		Stats().cache_bytes.store(impl->cache_capacity * 0x40000ULL, std::memory_order_relaxed);
+	}
 	if (DebugEnabled()) {
 		std::fprintf(stderr, "[pkg] decoded span cache: %zu spans (%zu MiB)\n",
 		             impl->cache_capacity,
@@ -1682,8 +2120,18 @@ std::vector<PkgArchive::DirEntry> PkgArchive::List(std::string_view member) cons
 }
 
 uint64_t PkgArchive::Read(uint64_t id, uint64_t offset, uint32_t size, void* data) {
+	TraceRequest(id, offset, size);
 	const bool stats = StatsEnabled();
-	uint64_t   result = 0;
+	const bool track = TimingEnabled();
+	const auto wall_t0 = track ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
+	const auto cpu_t0  = track ? ThreadCpuNowNs() : 0;
+	const ThreadUsage usage_t0 = track ? ReadThreadUsage() : ThreadUsage {};
+	CallTrace  trace;
+	CallTrace* previous_trace = g_call_trace;
+	if (track) {
+		g_call_trace = &trace;
+	}
+	uint64_t result = 0;
 	if (id != 0 && id <= m_impl->files.size() && data != nullptr && size != 0) {
 		const auto& sf = m_impl->files[static_cast<size_t>(id - 1)];
 		if (offset < sf.size) {
@@ -1698,9 +2146,82 @@ uint64_t PkgArchive::Read(uint64_t id, uint64_t offset, uint32_t size, void* dat
 			}
 		}
 	}
+	if (track) {
+		g_call_trace = previous_trace;
+		const ThreadUsage usage_t1 = ReadThreadUsage();
+		trace.minflt = usage_t1.minflt >= usage_t0.minflt ? usage_t1.minflt - usage_t0.minflt : 0;
+		trace.majflt = usage_t1.majflt >= usage_t0.majflt ? usage_t1.majflt - usage_t0.majflt : 0;
+		trace.nvcsw = usage_t1.nvcsw >= usage_t0.nvcsw ? usage_t1.nvcsw - usage_t0.nvcsw : 0;
+		trace.nivcsw = usage_t1.nivcsw >= usage_t0.nivcsw ? usage_t1.nivcsw - usage_t0.nivcsw : 0;
+		const uint64_t wall_ns = static_cast<uint64_t>(
+		    std::chrono::duration_cast<std::chrono::nanoseconds>(
+		        std::chrono::steady_clock::now() - wall_t0)
+		        .count());
+		const uint64_t cpu_ns = ThreadCpuNowNs() - cpu_t0;
+		PkgFileStat* fs = nullptr;
+		if (id > 0 && id < m_impl->file_stats.size()) {
+			fs = m_impl->file_stats[static_cast<size_t>(id)];
+		}
+		if (fs != nullptr) {
+			fs->calls.fetch_add(1, std::memory_order_relaxed);
+			fs->req_bytes.fetch_add(result, std::memory_order_relaxed);
+			fs->wall_ns.fetch_add(wall_ns, std::memory_order_relaxed);
+			fs->cpu_ns.fetch_add(cpu_ns, std::memory_order_relaxed);
+			fs->decode_ns.fetch_add(trace.decode_ns, std::memory_order_relaxed);
+			fs->decode_cpu_ns.fetch_add(trace.decode_cpu_ns, std::memory_order_relaxed);
+			fs->io_ns.fetch_add(trace.io_ns, std::memory_order_relaxed);
+			fs->wait_ns.fetch_add(trace.wait_ns, std::memory_order_relaxed);
+			fs->copy_ns.fetch_add(trace.copy_ns, std::memory_order_relaxed);
+			fs->lock_ns.fetch_add(trace.lock_ns, std::memory_order_relaxed);
+			fs->minflt.fetch_add(trace.minflt, std::memory_order_relaxed);
+			fs->majflt.fetch_add(trace.majflt, std::memory_order_relaxed);
+			fs->nvcsw.fetch_add(trace.nvcsw, std::memory_order_relaxed);
+			fs->nivcsw.fetch_add(trace.nivcsw, std::memory_order_relaxed);
+			fs->spans.fetch_add(trace.spans, std::memory_order_relaxed);
+			fs->cache_hits.fetch_add(trace.cache_hits, std::memory_order_relaxed);
+			fs->cache_misses.fetch_add(trace.cache_misses, std::memory_order_relaxed);
+			uint64_t old_max = fs->max_wall_ns.load(std::memory_order_relaxed);
+			while (wall_ns > old_max &&
+			       !fs->max_wall_ns.compare_exchange_weak(old_max, wall_ns,
+			                                               std::memory_order_relaxed)) {
+			}
+			if (wall_ns >= old_max) {
+				fs->max_offset.store(offset, std::memory_order_relaxed);
+				fs->max_size.store(size, std::memory_order_relaxed);
+				fs->max_result.store(result, std::memory_order_relaxed);
+			}
+			const double threshold_ms = PkgTraceThresholdMs();
+			if (threshold_ms > 0.0 &&
+			    static_cast<double>(wall_ns) >= threshold_ms * 1.0e6) {
+				PrintSlowRead(fs->path, id, offset, size, static_cast<uint32_t>(result),
+				              wall_ns, cpu_ns, trace);
+			}
+		}
+		if (stats) {
+			Stats().copy_ns.fetch_add(trace.copy_ns, std::memory_order_relaxed);
+			Stats().lock_ns.fetch_add(trace.lock_ns, std::memory_order_relaxed);
+			Stats().minflt.fetch_add(trace.minflt, std::memory_order_relaxed);
+			Stats().majflt.fetch_add(trace.majflt, std::memory_order_relaxed);
+			Stats().nvcsw.fetch_add(trace.nvcsw, std::memory_order_relaxed);
+			Stats().nivcsw.fetch_add(trace.nivcsw, std::memory_order_relaxed);
+		}
+	}
 	if (stats) {
 		Stats().read_calls.fetch_add(1, std::memory_order_relaxed);
 		Stats().read_bytes.fetch_add(result, std::memory_order_relaxed);
+		if (result <= 4096) {
+			Stats().req_le_4k.fetch_add(1, std::memory_order_relaxed);
+		} else if (result <= 16384) {
+			Stats().req_le_16k.fetch_add(1, std::memory_order_relaxed);
+		} else if (result <= 65536) {
+			Stats().req_le_64k.fetch_add(1, std::memory_order_relaxed);
+		} else if (result <= 131072) {
+			Stats().req_le_128k.fetch_add(1, std::memory_order_relaxed);
+		} else if (result <= 262144) {
+			Stats().req_le_256k.fetch_add(1, std::memory_order_relaxed);
+		} else {
+			Stats().req_gt_256k.fetch_add(1, std::memory_order_relaxed);
+		}
 		StatsMaybePrint();
 	}
 	return result;
