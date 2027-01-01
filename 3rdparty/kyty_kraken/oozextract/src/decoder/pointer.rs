@@ -95,7 +95,7 @@ impl<const DEST: u8> std::ops::Add<usize> for Pointer<DEST> {
 
     fn add(self, rhs: usize) -> Self::Output {
         Pointer {
-            index: self.index + rhs,
+            index: self.index.wrapping_add(rhs),
             ..self
         }
     }
@@ -106,7 +106,7 @@ impl<const DEST: u8> std::ops::Add<usize> for &Pointer<DEST> {
 
     fn add(self, rhs: usize) -> Self::Output {
         Pointer {
-            index: self.index + rhs,
+            index: self.index.wrapping_add(rhs),
             ..*self
         }
     }
@@ -125,13 +125,13 @@ impl<const DEST: u8> std::ops::Add<i32> for Pointer<DEST> {
 
 impl<const DEST: u8> std::ops::AddAssign<usize> for Pointer<DEST> {
     fn add_assign(&mut self, rhs: usize) {
-        self.index += rhs
+        self.index = self.index.wrapping_add(rhs)
     }
 }
 
 impl<const DEST: u8> std::ops::SubAssign<usize> for Pointer<DEST> {
     fn sub_assign(&mut self, rhs: usize) {
-        self.index -= rhs
+        self.index = self.index.wrapping_sub(rhs)
     }
 }
 
@@ -186,9 +186,29 @@ impl<const DEST: u8> std::ops::Sub<i32> for Pointer<DEST> {
 }
 
 impl Core<'_> {
+    #[inline(always)]
+    pub(crate) fn raw_const_buf<const DEST: u8>(&self, p: Pointer<DEST>) -> (*const u8, usize) {
+        match p.dest() {
+            PointerDest::Null => (std::ptr::null(), 0),
+            PointerDest::Input => (self.input.as_ptr(), self.input.len()),
+            PointerDest::Output => (self.output.as_ptr(), self.output.len()),
+            PointerDest::Scratch => (self.scratch.as_ptr(), self.scratch.len()),
+            PointerDest::Temp => (self.tmp.as_ptr(), self.tmp.len()),
+        }
+    }
+    #[inline(always)]
+    pub(crate) fn raw_mut_buf<const DEST: u8>(&mut self, p: Pointer<DEST>) -> (*mut u8, usize) {
+        match p.dest() {
+            PointerDest::Null => (std::ptr::null_mut(), 0),
+            PointerDest::Input => (std::ptr::null_mut(), 0),
+            PointerDest::Output => (self.output.as_mut_ptr(), self.output.len()),
+            PointerDest::Scratch => (self.scratch.as_mut_ptr(), self.scratch.len()),
+            PointerDest::Temp => (self.tmp.as_mut_ptr(), self.tmp.len()),
+        }
+    }
     pub fn get_byte<const DEST: u8>(&self, p: Pointer<DEST>) -> Res<u8> {
         Ok(match p.dest() {
-            PointerDest::Null => panic!(),
+            PointerDest::Null => None,
             PointerDest::Input => self.input.get(p.index),
             PointerDest::Output => self.output.get(p.index),
             PointerDest::Scratch => self.scratch.get(p.index),
@@ -198,22 +218,29 @@ impl Core<'_> {
         .msg_of(&p)?)
     }
     pub fn get_slice<const DEST: u8>(&mut self, p: Pointer<DEST>, n: usize) -> Res<&[u8]> {
+        let end = p.index.checked_add(n).msg_of(&(p, n))?;
         Ok(match p.dest() {
-            PointerDest::Null => panic!(),
-            PointerDest::Input => self.input.get(p.index..p.index + n),
-            PointerDest::Output => self.output.get(p.index..p.index + n),
-            PointerDest::Scratch => self.scratch.get(p.index..p.index + n),
-            PointerDest::Temp => self.tmp.get(p.index..p.index + n),
+            PointerDest::Null => None,
+            PointerDest::Input => self.input.get(p.index..end),
+            PointerDest::Output => self.output.get(p.index..end),
+            PointerDest::Scratch => self.scratch.get(p.index..end),
+            PointerDest::Temp => self.tmp.get(p.index..end),
         }
-        .message(|_| format!("oob {}..{}", p, p.index + n))?)
+        .message(|_| format!("oob {}..{}", p, end))?)
     }
     pub fn get_le_bytes<const DEST: u8>(&mut self, p: Pointer<DEST>, n: usize) -> Res<usize> {
+        if n > size_of::<usize>() {
+            Err(ErrorBuilder::default())?;
+        }
         let mut bytes = [0; size_of::<usize>()];
         bytes[..n].copy_from_slice(self.get_slice(p, n)?);
         Ok(usize::from_le_bytes(bytes))
     }
     pub fn get_be_bytes<const DEST: u8>(&mut self, p: Pointer<DEST>, n: usize) -> Res<usize> {
         const B: usize = size_of::<usize>();
+        if n > B {
+            Err(ErrorBuilder::default())?;
+        }
         let mut bytes = [0; B];
         bytes[B - n..].copy_from_slice(self.get_slice(p, n)?);
         Ok(usize::from_be_bytes(bytes))
@@ -223,7 +250,7 @@ impl Core<'_> {
         p: Pointer<DEST>,
     ) -> Res<[u8; LEN]> {
         let src = match p.dest() {
-            PointerDest::Null => panic!(),
+            PointerDest::Null => Err(ErrorBuilder::default())?,
             PointerDest::Input => self.input,
             PointerDest::Output => self.output,
             PointerDest::Scratch => self.scratch,
@@ -246,14 +273,18 @@ impl Core<'_> {
         v: [u8; LEN],
     ) -> Res<()> {
         let src = match p.dest() {
-            PointerDest::Null => panic!(),
-            PointerDest::Input => panic!(),
+            PointerDest::Null => Err(ErrorBuilder::default())?,
+            PointerDest::Input => Err(ErrorBuilder::default())?,
             PointerDest::Output => &mut self.output,
             PointerDest::Scratch => &mut self.scratch,
             PointerDest::Temp => &mut self.tmp,
         };
-        let len = LEN.min(src.len() - p.index);
-        src[p.index..p.index + len].copy_from_slice(&v[..len]);
+        let remaining = src.len().checked_sub(p.index).msg_of(&p)?;
+        let len = LEN.min(remaining);
+        let end = p.index + len;
+        src.get_mut(p.index..end)
+            .msg_of(&(p, len))?
+            .copy_from_slice(&v[..len]);
         Ok(())
     }
 
@@ -273,12 +304,13 @@ impl Core<'_> {
 
     pub fn set_bytes<const DEST: u8>(&mut self, p: Pointer<DEST>, v: &[u8]) -> Res<()> {
         p.debug(v.len());
+        let end = p.index.checked_add(v.len()).msg_of(&p)?;
         match p.dest() {
             PointerDest::Null => None,
             PointerDest::Input => None,
-            PointerDest::Output => self.output.get_mut(p.index..p.index + v.len()),
-            PointerDest::Scratch => self.scratch.get_mut(p.index..p.index + v.len()),
-            PointerDest::Temp => self.tmp.get_mut(p.index..p.index + v.len()),
+            PointerDest::Output => self.output.get_mut(p.index..end),
+            PointerDest::Scratch => self.scratch.get_mut(p.index..end),
+            PointerDest::Temp => self.tmp.get_mut(p.index..end),
         }
         .message(|_| format!("Writing {} bytes to {}", v.len(), p))?
         .copy_from_slice(v);
@@ -289,7 +321,7 @@ impl Core<'_> {
     /// for any other arch this function is just a placeholder
     pub fn prefetch<const SRC: u8>(&mut self, p: Pointer<SRC>) {
         let _target = match p.dest() {
-            PointerDest::Null => panic!(),
+            PointerDest::Null => return,
             PointerDest::Input => self.input,
             PointerDest::Output => self.output,
             PointerDest::Scratch => self.scratch,
@@ -329,16 +361,18 @@ impl Core<'_> {
                 PointerDest::Scratch => self.scratch,
                 PointerDest::Temp => self.tmp,
             };
-            if src.index.max(dest.index) + bytes > buf.len() {
-                Err(ErrorBuilder {
-                    #[cfg(feature = "verbose_errors")]
-                    message: Some(format!("{}, {}, {}, {}", bytes, src, dest, buf.len())),
-                    ..Default::default()
-                })?
+            let req_len = src
+                .index
+                .max(dest.index)
+                .checked_add(bytes)
+                .msg_of(&"repeat_copy_64 range")?;
+            if req_len > buf.len() {
+                Err(ErrorBuilder::default())?
             }
             let mut n = 0;
             while n < bytes {
-                buf.copy_within(src.index + n..src.index + bytes.min(n + 8), dest.index + n);
+                let end = src.index + bytes.min(n.saturating_add(8));
+                buf.copy_within(src.index + n..end, dest.index + n);
                 n += 8;
             }
             Ok(())
@@ -382,7 +416,9 @@ impl Core<'_> {
         n: usize,
     ) -> Res<()> {
         dest.debug(n);
-        let req_len = src.index.max(dest.index) + n;
+        let src_end = src.index.checked_add(n).msg_of(&(src, n))?;
+        let dest_end = dest.index.checked_add(n).msg_of(&(dest, n))?;
+        let req_len = src_end.max(dest_end);
         if dest.dest() == src.dest() {
             if dest.index != src.index {
                 match dest.dest() {
@@ -390,13 +426,16 @@ impl Core<'_> {
                     PointerDest::Input => Err(ErrorBuilder::default())?,
                     PointerDest::Output => {
                         self.assert_le(req_len, self.output.len())?;
-                        self.output
-                            .copy_within(src.index..src.index + n, dest.index)
+                        self.output.copy_within(src.index..src_end, dest.index)
                     }
-                    PointerDest::Scratch => self
-                        .scratch
-                        .copy_within(src.index..src.index + n, dest.index),
-                    PointerDest::Temp => self.tmp.copy_within(src.index..src.index + n, dest.index),
+                    PointerDest::Scratch => {
+                        self.assert_le(req_len, self.scratch.len())?;
+                        self.scratch.copy_within(src.index..src_end, dest.index)
+                    }
+                    PointerDest::Temp => {
+                        self.assert_le(req_len, self.tmp.len())?;
+                        self.tmp.copy_within(src.index..src_end, dest.index)
+                    }
                 }
             }
         } else {
@@ -405,38 +444,46 @@ impl Core<'_> {
                 PointerDest::Input => Err(ErrorBuilder::default())?,
                 PointerDest::Output => self
                     .output
-                    .get_mut(dest.index..dest.index + n)
+                    .get_mut(dest.index..dest_end)
                     .msg_of(&(dest, n))?
                     .copy_from_slice(
                         match src.dest() {
                             PointerDest::Null => None,
-                            PointerDest::Input => self.input.get(src.index..src.index + n),
+                            PointerDest::Input => self.input.get(src.index..src_end),
                             PointerDest::Output => None,
-                            PointerDest::Scratch => self.scratch.get(src.index..src.index + n),
-                            PointerDest::Temp => self.tmp.get(src.index..src.index + n),
+                            PointerDest::Scratch => self.scratch.get(src.index..src_end),
+                            PointerDest::Temp => self.tmp.get(src.index..src_end),
                         }
                         .msg_of(&(src, n))?,
                     ),
-                PointerDest::Scratch => self.scratch[dest.index..dest.index + n].copy_from_slice(
-                    match src.dest() {
-                        PointerDest::Null => None,
-                        PointerDest::Input => self.input.get(src.index..src.index + n),
-                        PointerDest::Output => self.output.get(src.index..src.index + n),
-                        PointerDest::Scratch => None,
-                        PointerDest::Temp => self.tmp.get(src.index..src.index + n),
-                    }
-                    .msg_of(&(src, n))?,
-                ),
-                PointerDest::Temp => self.tmp[dest.index..dest.index + n].copy_from_slice(
-                    match src.dest() {
-                        PointerDest::Null => None,
-                        PointerDest::Input => self.input.get(src.index..src.index + n),
-                        PointerDest::Output => self.output.get(src.index..src.index + n),
-                        PointerDest::Scratch => self.scratch.get(src.index..src.index + n),
-                        PointerDest::Temp => None,
-                    }
-                    .msg_of(&(src, n))?,
-                ),
+                PointerDest::Scratch => self
+                    .scratch
+                    .get_mut(dest.index..dest_end)
+                    .msg_of(&(dest, n))?
+                    .copy_from_slice(
+                        match src.dest() {
+                            PointerDest::Null => None,
+                            PointerDest::Input => self.input.get(src.index..src_end),
+                            PointerDest::Output => self.output.get(src.index..src_end),
+                            PointerDest::Scratch => None,
+                            PointerDest::Temp => self.tmp.get(src.index..src_end),
+                        }
+                        .msg_of(&(src, n))?,
+                    ),
+                PointerDest::Temp => self
+                    .tmp
+                    .get_mut(dest.index..dest_end)
+                    .msg_of(&(dest, n))?
+                    .copy_from_slice(
+                        match src.dest() {
+                            PointerDest::Null => None,
+                            PointerDest::Input => self.input.get(src.index..src_end),
+                            PointerDest::Output => self.output.get(src.index..src_end),
+                            PointerDest::Scratch => self.scratch.get(src.index..src_end),
+                            PointerDest::Temp => None,
+                        }
+                        .msg_of(&(src, n))?,
+                    ),
             }
         }
         Ok(())
@@ -444,12 +491,13 @@ impl Core<'_> {
 
     pub fn memset<const DEST: u8>(&mut self, p: Pointer<DEST>, v: u8, n: usize) -> Res<()> {
         p.debug(n);
+        let end = p.index.checked_add(n).msg_of(&(p, n))?;
         match p.dest() {
             PointerDest::Null => Err(ErrorBuilder::default())?,
             PointerDest::Input => Err(ErrorBuilder::default())?,
-            PointerDest::Output => self.output.get_mut(p.index..p.index + n).msg_of(&(p, n))?,
-            PointerDest::Scratch => &mut self.scratch[p.index..p.index + n],
-            PointerDest::Temp => &mut self.tmp[p.index..p.index + n],
+            PointerDest::Output => self.output.get_mut(p.index..end).msg_of(&(p, n))?,
+            PointerDest::Scratch => self.scratch.get_mut(p.index..end).msg_of(&(p, n))?,
+            PointerDest::Temp => self.tmp.get_mut(p.index..end).msg_of(&(p, n))?,
         }
         .fill(v);
         Ok(())

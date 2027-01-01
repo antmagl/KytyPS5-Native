@@ -5,7 +5,7 @@ pub(crate) mod tans;
 
 use crate::algorithm::Algorithm;
 use crate::ooz::error::End::Idx;
-use crate::ooz::error::{ErrorContext, Res, ResultBuilder, WithContext};
+use crate::ooz::error::{ErrorBuilder, ErrorContext, Res, ResultBuilder, WithContext};
 use bit_reader::{BitReader, BitReader2};
 use huffman::{HuffRange, HuffReader, BASE_PREFIX};
 use pointer::{Pointer, PointerDest};
@@ -19,6 +19,10 @@ pub(crate) struct Core<'a> {
     pub src: Pointer<{ PointerDest::INPUT }>,
     pub dst: Pointer<{ PointerDest::OUTPUT }>,
     pub dst_end: Pointer<{ PointerDest::OUTPUT }>,
+    /// Absolute output index that a partial decode must make valid.
+    pub stop: usize,
+    /// Whether optimized decoder paths are enabled.
+    pub fast_decoder: bool,
 }
 
 impl Core<'_> {
@@ -38,6 +42,8 @@ impl Core<'_> {
             src: pointer::input(0),
             dst: pointer::output(offset),
             dst_end: pointer::output(offset + out_len),
+            stop: offset + out_len,
+            fast_decoder: true,
         }
     }
 
@@ -50,6 +56,12 @@ impl Core<'_> {
         let mut src_used;
 
         while self.dst_end > self.dst {
+            if self.stop < self.dst_end.index && self.stop <= self.dst.index {
+                // The requested output prefix is already valid; consume the rest of the
+                // compressed block without decoding its later chunks.
+                self.src.index = self.input.len();
+                return Ok(self.input.len());
+            }
             let dst_count = std::cmp::min(self.dst_end - self.dst, 0x20000);
             self.assert_le(4, src_end - self.src)?;
             let chunkhdr = self.get_be_bytes(self.src, 3).at(self)?;
@@ -154,16 +166,162 @@ impl Core<'_> {
 
         if multi_dist_scale == 0 {
             // Traditional way of coding offsets
-            for c in offs_stream.chunks_mut(2) {
-                c[0] = -bits_a
-                    .read_distance(self, self.get_byte(packed_offs_stream)?.into())
-                    .at(self)?;
-                packed_offs_stream += 1;
-                if c.len() == 2 {
-                    c[1] = -bits_b
-                        .read_distance_b(self, self.get_byte(packed_offs_stream)?.into())
+            let (src_base, src_len) = self.raw_const_buf(src);
+            let (offs_base, offs_cap) = self.raw_const_buf(packed_offs_stream);
+            let mut done = false;
+            if self.fast_decoder && !src_base.is_null() && !offs_base.is_null() &&
+                src.index <= src_end.index && src_end.index <= src_len &&
+                packed_offs_stream.index <= offs_cap &&
+                offs_stream.len() <= offs_cap - packed_offs_stream.index
+            {
+                // Decode the two bitstreams (forward from src, backward from src_end) with
+                // direct 32-bit loads at absolute bit positions instead of the per-offset
+                // byte-at-a-time refill loop. Rebuild the original BitReader window state
+                // afterwards for the length stream that follows; any tail or malformed
+                // case falls back to that original loop.
+                #[inline(always)]
+                fn bits_at(
+                    base: *const u8,
+                    start: usize,
+                    end: usize,
+                    backward: bool,
+                    bit_pos: &mut usize,
+                    n: usize,
+                ) -> Option<u32> {
+                    let byte = *bit_pos >> 3;
+                    let off = (*bit_pos & 7) as u32;
+                    let stream_len = end - start;
+                    if stream_len < 4 || byte > stream_len - 4 {
+                        return None;
+                    }
+                    let word = if !backward {
+                        let bytes = unsafe { *(base.add(start + byte) as *const [u8; 4]) };
+                        u32::from_be_bytes(bytes)
+                    } else {
+                        let bytes = unsafe { *(base.add(end - byte - 4) as *const [u8; 4]) };
+                        u32::from_le_bytes(bytes)
+                    };
+                    let v = (word << off) >> (32 - n);
+                    *bit_pos += n;
+                    Some(v)
+                }
+                #[inline(always)]
+                fn distance_at(
+                    base: *const u8,
+                    start: usize,
+                    end: usize,
+                    backward: bool,
+                    bit_pos: &mut usize,
+                    v: i32,
+                ) -> Option<i32> {
+                    let rv = if v < 0xF0 {
+                        let n = ((v >> 4) + 4) as usize;
+                        let top = bits_at(base, start, end, backward, bit_pos, n)? as u32;
+                        ((top + (1u32 << n)) << 4)
+                            .wrapping_add((v & 0xF) as u32)
+                            .wrapping_sub(248)
+                    } else {
+                        let n = (v - 0xF0 + 4) as usize;
+                        let top = bits_at(base, start, end, backward, bit_pos, n)? as u32;
+                        let mut rv = 8_322_816u32.wrapping_add((top + (1u32 << n)) << 12);
+                        rv = rv.wrapping_add(bits_at(base, start, end, backward, bit_pos, 12)?);
+                        rv
+                    };
+                    Some(rv as i32)
+                }
+                fn rebuild(
+                    base: *const u8,
+                    start: usize,
+                    end: usize,
+                    backward: bool,
+                    consumed: usize,
+                ) -> Option<(usize, i32, u32)> {
+                    let ceil = (consumed + 7) >> 3;
+                    let bitpos = consumed as i32 - 8 * ceil as i32;
+                    let p = if !backward {
+                        start.checked_add(3)?.checked_add(ceil)?
+                    } else {
+                        end.checked_sub(3)?.checked_sub(ceil)?
+                    };
+                    let valid = (24 - bitpos) as usize;
+                    let stream_len = end - start;
+                    let mut bits = 0u32;
+                    for i in 0..valid {
+                        let bi = consumed + i;
+                        let byte = bi >> 3;
+                        let bit = 7 - (bi & 7);
+                        if byte < stream_len {
+                            let idx = if !backward { start + byte } else { end - 1 - byte };
+                            if ((unsafe { *base.add(idx) } >> bit) & 1) != 0 {
+                                bits |= 1u32 << (31 - i);
+                            }
+                        }
+                    }
+                    Some((p, bitpos, bits))
+                }
+                if bits_a.bitpos <= 0 && bits_b.bitpos <= 0 &&
+                    bits_a.p.index >= src.index && bits_b.p.index <= src_end.index &&
+                    bits_a.p.index <= src_len && bits_b.p.index <= src_len
+                {
+                    let ca0 = (bits_a.p.index - src.index) as i64 * 8 - 24 + bits_a.bitpos as i64;
+                    let cb0 = (src_end.index - bits_b.p.index) as i64 * 8 - 24 + bits_b.bitpos as i64;
+                    if ca0 >= 0 && cb0 >= 0 {
+                        let mut ca = ca0 as usize;
+                        let mut cb = cb0 as usize;
+                        let mut pi = packed_offs_stream.index;
+                        let mut ok = true;
+                        for c in offs_stream.chunks_mut(2) {
+                            let v = unsafe { *offs_base.add(pi) } as i32;
+                            pi += 1;
+                            match distance_at(src_base, src.index, src_end.index, false, &mut ca, v) {
+                                Some(d) => c[0] = -d,
+                                None => {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                            if c.len() == 2 {
+                                let v = unsafe { *offs_base.add(pi) } as i32;
+                                pi += 1;
+                                match distance_at(src_base, src.index, src_end.index, true, &mut cb, v) {
+                                    Some(d) => c[1] = -d,
+                                    None => {
+                                        ok = false;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if ok {
+                            if let (Some((pa, ba, va)), Some((pb, bb, vb))) = (
+                                rebuild(src_base, src.index, src_end.index, false, ca),
+                                rebuild(src_base, src.index, src_end.index, true, cb),
+                            ) {
+                                bits_a.p.index = pa;
+                                bits_a.bitpos = ba;
+                                bits_a.bits = va;
+                                bits_b.p.index = pb;
+                                bits_b.bitpos = bb;
+                                bits_b.bits = vb;
+                                packed_offs_stream.index = pi;
+                                done = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if !done {
+                for c in offs_stream.chunks_mut(2) {
+                    c[0] = -bits_a
+                        .read_distance(self, self.get_byte(packed_offs_stream)?.into())
                         .at(self)?;
                     packed_offs_stream += 1;
+                    if c.len() == 2 {
+                        c[1] = -bits_b
+                            .read_distance_b(self, self.get_byte(packed_offs_stream)?.into())
+                            .at(self)?;
+                        packed_offs_stream += 1;
+                    }
                 }
             }
         } else {
@@ -246,10 +404,17 @@ impl Core<'_> {
             let mut v = u32::from(self.get_byte(packed_litlen_stream)?);
             packed_litlen_stream += 1;
             if v == 255 {
-                v = u32_len_stream_buf[u32_len_stream] + 255;
+                let extra = *u32_len_stream_buf.get(u32_len_stream).msg_of(&u32_len_stream)?;
+                v = extra
+                    .checked_add(255)
+                    .msg_of(&"length stream overflow")?;
                 u32_len_stream += 1;
             }
-            *val = (v + 3) as i32;
+            let len = u64::from(v) + 3;
+            if len > i32::MAX as u64 {
+                self.raise::<()>("length stream overflow".into())?;
+            }
+            *val = len as i32;
         }
         self.assert_eq(u32_len_stream, u32_len_stream_size)?;
         Ok(())
@@ -404,6 +569,7 @@ impl Core<'_> {
             self.assert_le(3, src_end - src)?;
             split_mid = self.get_le_bytes(src, 2).at(self)?;
             src += 2;
+            self.assert_le(split_mid, src_end - src)?;
             let mut hr = HuffReader {
                 output,
                 output_end: output + output_size,
@@ -499,8 +665,12 @@ impl Core<'_> {
                     self.assert_le(codelen, 11)?;
                     avg_bits_x4 = codelen + ((3 * avg_bits_x4 + 2) >> 2);
                     bits.refill(self).at(self)?;
-                    syms[code_prefix[usize::try_from(codelen).unwrap()]] = sym as _;
-                    code_prefix[usize::try_from(codelen).unwrap()] += 1;
+                    let idx = usize::try_from(codelen).map_err(|_| ErrorBuilder::default())?;
+                    let slot = *code_prefix.get(idx).msg_of(&codelen)?;
+                    *syms.get_mut(slot).msg_of(&slot)? = sym as _;
+                    *code_prefix.get_mut(idx).msg_of(&codelen)? = slot
+                        .checked_add(1)
+                        .msg_of(&slot)?;
                     sym += 1;
                     n -= 1;
                     if n == 0 {
@@ -516,7 +686,9 @@ impl Core<'_> {
             let num_symbols = bits.read_bits_no_refill(8);
             self.assert_ne(num_symbols, 0)?;
             if num_symbols == 1 {
-                syms[0] = bits.read_bits_no_refill(8) as _;
+                *syms
+                    .get_mut(0)
+                    .msg_of(&0usize)? = bits.read_bits_no_refill(8) as _;
             } else {
                 let codelen_bits = bits.read_bits_no_refill(3);
                 self.assert_le(codelen_bits, 4)?;
@@ -524,9 +696,13 @@ impl Core<'_> {
                     bits.refill(self).at(self)?;
                     let sym = bits.read_bits_no_refill(8) as u8;
                     let codelen = bits.read_bits_no_refill_zero(codelen_bits) + 1;
-                    assert!(codelen <= 11, "{}", codelen);
-                    syms[code_prefix[usize::try_from(codelen).unwrap()]] = sym;
-                    code_prefix[usize::try_from(codelen).unwrap()] += 1;
+                    self.assert_le(codelen, 11)?;
+                    let idx = usize::try_from(codelen).map_err(|_| ErrorBuilder::default())?;
+                    let slot = *code_prefix.get(idx).msg_of(&codelen)?;
+                    *syms.get_mut(slot).msg_of(&slot)? = sym;
+                    *code_prefix.get_mut(idx).msg_of(&codelen)? = slot
+                        .checked_add(1)
+                        .msg_of(&slot)?;
                 }
             }
             Ok(num_symbols)
@@ -546,13 +722,19 @@ impl Core<'_> {
         let fluff = bits.read_fluff(num_symbols);
 
         let mut code_len = [0; 512];
+        let len_with_fluff = usize::try_from(num_symbols)
+            .ok()
+            .and_then(|v| v.checked_add(fluff))
+            .msg_of(&(num_symbols, fluff))?;
+        self.assert_le(len_with_fluff, 512)?;
+        self.assert_le(num_symbols as usize, 512)?;
         let mut br2 = BitReader2 {
             bitpos: ((bits.bitpos - 24) & 7) as u32,
             p_end: bits.p_end,
             p: bits.p - ((24 - bits.bitpos + 7) >> 3) as u32,
         };
 
-        self.decode_golomb_rice_lengths(&mut code_len[..num_symbols as usize + fluff], &mut br2)
+        self.decode_golomb_rice_lengths(&mut code_len[..len_with_fluff], &mut br2)
             .at(self)?;
         self.decode_golomb_rice_bits(
             &mut code_len[..num_symbols as usize],

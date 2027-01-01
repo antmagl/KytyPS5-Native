@@ -49,76 +49,207 @@ impl<const SRC: u8, const DST: u8> HuffReader<SRC, DST> {
         let mut dst = self.output;
         let mut dst_end = self.output_end;
 
-        assert!(src <= src_mid, "{:?} > {:?}", src, src_mid);
+        self.assert(src <= src_mid, "huffman src past mid")?;
+        self.assert(src_mid <= src_end, "huffman mid past end")?;
 
-        if (self.src_end - src_mid) >= 4 && (dst_end - dst) >= 6 {
-            dst_end -= 5;
-            src_end -= 4;
+        if !core.fast_decoder {
+            if (self.src_end - src_mid) >= 4 && (dst_end - dst) >= 6 {
+                dst_end -= 5;
+                src_end -= 4;
 
-            let mut tmp = [0; 8];
-            while dst < dst_end && src <= src_mid && src_mid <= src_end {
-                src_bits |= (core.get_le_bytes(src, 4).at(core)? as u32) << src_bitpos;
-                src += (31 - src_bitpos) >> 3;
+                let mut tmp = [0; 8];
+                while dst < dst_end && src <= src_mid && src_mid <= src_end {
+                    src_bits |= (core.get_le_bytes(src, 4).at(core)? as u32) << src_bitpos;
+                    src += (31 - src_bitpos) >> 3;
 
-                src_end_bits |= (core.get_be_bytes(src_end, 4).at(core)? as u32) << src_end_bitpos;
-                src_end -= (31 - src_end_bitpos) >> 3;
+                    src_end_bits |=
+                        (core.get_be_bytes(src_end, 4).at(core)? as u32) << src_end_bitpos;
+                    src_end -= (31 - src_end_bitpos) >> 3;
 
-                src_mid_bits |= (core.get_le_bytes(src_mid, 4).at(core)? as u32) << src_mid_bitpos;
-                src_mid += (31 - src_mid_bitpos) >> 3;
+                    src_mid_bits |=
+                        (core.get_le_bytes(src_mid, 4).at(core)? as u32) << src_mid_bitpos;
+                    src_mid += (31 - src_mid_bitpos) >> 3;
 
-                src_bitpos |= 0x18;
-                src_end_bitpos |= 0x18;
-                src_mid_bitpos |= 0x18;
+                    src_bitpos |= 0x18;
+                    src_end_bitpos |= 0x18;
+                    src_mid_bitpos |= 0x18;
 
-                k = (src_bits & 0x7FF) as _;
-                n = lut.bits2len.get_copy(k)?;
-                src_bits >>= n as u32;
-                src_bitpos -= n as i32;
-                tmp[0] = lut.bits2sym.get_copy(k)?;
+                    k = (src_bits & 0x7FF) as _;
+                    let v = *lut.lut.get(k).msg_of(&k)?;
+                    n = (v >> 8) as u8;
+                    src_bits >>= n as u32;
+                    src_bitpos -= n as i32;
+                    tmp[0] = v as u8;
 
-                k = (src_end_bits & 0x7FF) as _;
-                n = lut.bits2len.get_copy(k)?;
-                src_end_bits >>= n as u32;
-                src_end_bitpos -= n as i32;
-                tmp[1] = lut.bits2sym.get_copy(k)?;
+                    k = (src_end_bits & 0x7FF) as _;
+                    let v = *lut.lut.get(k).msg_of(&k)?;
+                    n = (v >> 8) as u8;
+                    src_end_bits >>= n as u32;
+                    src_end_bitpos -= n as i32;
+                    tmp[1] = v as u8;
 
-                k = (src_mid_bits & 0x7FF) as _;
-                n = lut.bits2len.get_copy(k)?;
-                src_mid_bits >>= n as u32;
-                src_mid_bitpos -= n as i32;
-                tmp[2] = lut.bits2sym.get_copy(k)?;
+                    k = (src_mid_bits & 0x7FF) as _;
+                    let v = *lut.lut.get(k).msg_of(&k)?;
+                    n = (v >> 8) as u8;
+                    src_mid_bits >>= n as u32;
+                    src_mid_bitpos -= n as i32;
+                    tmp[2] = v as u8;
 
-                k = (src_bits & 0x7FF) as _;
-                n = lut.bits2len.get_copy(k)?;
-                src_bits >>= n as u32;
-                src_bitpos -= n as i32;
-                tmp[3] = lut.bits2sym.get_copy(k)?;
+                    k = (src_bits & 0x7FF) as _;
+                    let v = *lut.lut.get(k).msg_of(&k)?;
+                    n = (v >> 8) as u8;
+                    src_bits >>= n as u32;
+                    src_bitpos -= n as i32;
+                    tmp[3] = v as u8;
 
-                k = (src_end_bits & 0x7FF) as _;
-                n = lut.bits2len.get_copy(k)?;
-                src_end_bits >>= n as u32;
-                src_end_bitpos -= n as i32;
-                tmp[4] = lut.bits2sym.get_copy(k)?;
+                    k = (src_end_bits & 0x7FF) as _;
+                    let v = *lut.lut.get(k).msg_of(&k)?;
+                    n = (v >> 8) as u8;
+                    src_end_bits >>= n as u32;
+                    src_end_bitpos -= n as i32;
+                    tmp[4] = v as u8;
 
-                k = (src_mid_bits & 0x7FF) as _;
-                n = lut.bits2len.get_copy(k)?;
-                src_mid_bits >>= n as u32;
-                src_mid_bitpos -= n as i32;
-                tmp[5] = lut.bits2sym.get_copy(k)?;
+                    k = (src_mid_bits & 0x7FF) as _;
+                    let v = *lut.lut.get(k).msg_of(&k)?;
+                    n = (v >> 8) as u8;
+                    src_mid_bits >>= n as u32;
+                    src_mid_bitpos -= n as i32;
+                    tmp[5] = v as u8;
 
-                core.set_arr(dst, tmp).at(self)?;
-                dst += 6;
+                    core.set_arr(dst, tmp).at(self)?;
+                    dst += 6;
+                }
+                dst_end += 5;
+
+                src -= src_bitpos >> 3;
+                src_bitpos &= 7;
+
+                src_end += 4 + (src_end_bitpos >> 3);
+                src_end_bitpos &= 7;
+
+                src_mid -= src_mid_bitpos >> 3;
+                src_mid_bitpos &= 7;
             }
-            dst_end += 5;
+        } else if (self.src_end - src_mid) >= 8 && (dst_end - dst) >= 15 {
+            let (src_ptr, src_cap) = core.raw_const_buf(src);
+            let (dst_ptr, dst_cap) = core.raw_mut_buf(dst);
+            let src_ok = !src_ptr.is_null()
+                && src.index <= src_cap
+                && src_mid.index <= src_cap
+                && src_end.index <= src_cap
+                && src.index <= src_mid.index
+                && src_mid.index <= src_end.index
+                && self.src_mid_org.index <= src_cap;
+            let dst_ok = !dst_ptr.is_null()
+                && dst.index <= dst_end.index
+                && dst_end.index <= dst_cap;
+            if src_ok && dst_ok {
+                let src_end_limit = src_end.index;
+                let mut s = src.index;
+                let mut sm = src_mid.index;
+                let mut se = src_end.index.checked_sub(8).msg_of(&"huffman src end")?;
+                let mut d = dst.index;
+                let d_end = dst_end.index - 14;
+                let mut sf = src_bits as u64;
+                let mut smb = src_mid_bits as u64;
+                let mut seb = src_end_bits as u64;
+                while d < d_end
+                    && s <= sm
+                    && sm <= se
+                    && se <= src_end_limit.saturating_sub(8)
+                {
+                    if !(0..=63).contains(&src_bitpos)
+                        || !(0..=63).contains(&src_end_bitpos)
+                        || !(0..=63).contains(&src_mid_bitpos)
+                    {
+                        break;
+                    }
+                    let delta_s = ((63 - src_bitpos) >> 3) as usize;
+                    let delta_e = ((63 - src_end_bitpos) >> 3) as usize;
+                    let delta_m = ((63 - src_mid_bitpos) >> 3) as usize;
+                    let next_s = match s.checked_add(delta_s) {
+                        Some(v) if v <= src_end_limit => v,
+                        _ => break,
+                    };
+                    let next_sm = match sm.checked_add(delta_m) {
+                        Some(v) if v <= src_end_limit => v,
+                        _ => break,
+                    };
+                    let next_se = match se.checked_sub(delta_e) {
+                        Some(v) => v,
+                        None => break,
+                    };
 
-            src -= src_bitpos >> 3;
-            src_bitpos &= 7;
-
-            src_end += 4 + (src_end_bitpos >> 3);
-            src_end_bitpos &= 7;
-
-            src_mid -= src_mid_bitpos >> 3;
-            src_mid_bitpos &= 7;
+                    let le_s = u64::from_le_bytes(unsafe {
+                        *(src_ptr.add(s) as *const [u8; 8])
+                    });
+                    sf |= le_s << src_bitpos;
+                    let be_e = u64::from_be_bytes(unsafe {
+                        *(src_ptr.add(se) as *const [u8; 8])
+                    });
+                    seb |= be_e << src_end_bitpos;
+                    let le_m = u64::from_le_bytes(unsafe {
+                        *(src_ptr.add(sm) as *const [u8; 8])
+                    });
+                    smb |= le_m << src_mid_bitpos;
+                    s = next_s;
+                    se = next_se;
+                    sm = next_sm;
+                    src_bitpos |= 0x38;
+                    src_end_bitpos |= 0x38;
+                    src_mid_bitpos |= 0x38;
+                    for j in 0..5 {
+                        let base = d + j * 3;
+                        let v = unsafe { *lut.lut.get_unchecked((sf & 0x7FF) as usize) };
+                        let n = (v >> 8) as u8;
+                        sf >>= n as u32;
+                        src_bitpos -= n as i32;
+                        unsafe { *dst_ptr.add(base) = v as u8; }
+                        let v = unsafe { *lut.lut.get_unchecked((seb & 0x7FF) as usize) };
+                        let n = (v >> 8) as u8;
+                        seb >>= n as u32;
+                        src_end_bitpos -= n as i32;
+                        unsafe { *dst_ptr.add(base + 1) = v as u8; }
+                        let v = unsafe { *lut.lut.get_unchecked((smb & 0x7FF) as usize) };
+                        let n = (v >> 8) as u8;
+                        smb >>= n as u32;
+                        src_mid_bitpos -= n as i32;
+                        unsafe { *dst_ptr.add(base + 2) = v as u8; }
+                    }
+                    d += 15;
+                }
+                self.assert(
+                    src_bitpos >= 0 && src_bitpos <= 63
+                        && src_end_bitpos >= 0 && src_end_bitpos <= 63
+                        && src_mid_bitpos >= 0 && src_mid_bitpos <= 63,
+                    "huffman bit position",
+                )?;
+                let next_s = s
+                    .checked_sub((src_bitpos >> 3) as usize)
+                    .msg_of(&"huffman src cursor")?;
+                let next_sm = sm
+                    .checked_sub((src_mid_bitpos >> 3) as usize)
+                    .msg_of(&"huffman mid cursor")?;
+                let next_se = se
+                    .checked_add(8 + (src_end_bitpos >> 3) as usize)
+                    .msg_of(&"huffman end cursor")?;
+                self.assert(
+                    next_s <= src_end_limit
+                        && next_sm <= src_end_limit
+                        && next_se <= src_end_limit,
+                    "huffman cursor past end",
+                )?;
+                src_bitpos &= 7;
+                src_end_bitpos &= 7;
+                src_mid_bitpos &= 7;
+                src.index = next_s;
+                src_mid.index = next_sm;
+                src_end.index = next_se;
+                dst.index = d;
+                src_bits = sf as u32;
+                src_mid_bits = smb as u32;
+                src_end_bits = seb as u32;
+            }
         }
         while dst < dst_end {
             if (src_mid - src) <= 1 {
@@ -129,11 +260,12 @@ impl<const SRC: u8, const DST: u8> HuffReader<SRC, DST> {
             } else {
                 src_bits |= (core.get_le_bytes(src, 2).at(core)? as u32) << src_bitpos;
             }
-            k = (src_bits & 0x7FF) as _;
-            n = lut.bits2len.get_copy(k)?;
+            k = (src_bits & 0x7FF) as usize;
+            let v = unsafe { *lut.lut.get_unchecked(k) };
+            n = (v >> 8) as u8;
             src_bitpos -= n as i32;
             src_bits >>= n as u32;
-            core.set(dst, lut.bits2sym.get_copy(k)?).at(self)?;
+            core.set(dst, v as u8).at(self)?;
             dst += 1;
             src += (7 - src_bitpos) >> 3;
             src_bitpos &= 7;
@@ -151,27 +283,27 @@ impl<const SRC: u8, const DST: u8> HuffReader<SRC, DST> {
                     src_mid_bits |=
                         (core.get_le_bytes(src_mid, 2).at(self)? as u32) << src_mid_bitpos;
                 }
-                core.set(dst, lut.bits2sym.get_copy((src_end_bits & 0x7FF) as usize)?)
-                    .at(self)?;
+                let v = unsafe { *lut.lut.get_unchecked((src_end_bits & 0x7FF) as usize) };
+                core.set(dst, v as u8).at(self)?;
                 dst += 1;
-                n = lut.bits2len.get_copy((src_end_bits & 0x7FF) as usize)?;
+                n = (v >> 8) as u8;
                 src_end_bitpos -= n as i32;
                 src_end_bits >>= n as u32;
                 src_end -= (7 - src_end_bitpos) >> 3;
                 src_end_bitpos &= 7;
                 if dst < dst_end {
-                    core.set(dst, lut.bits2sym.get_copy((src_mid_bits & 0x7FF) as usize)?)
-                        .at(self)?;
+                    let v = unsafe { *lut.lut.get_unchecked((src_mid_bits & 0x7FF) as usize) };
+                    core.set(dst, v as u8).at(self)?;
                     dst += 1;
-                    n = lut.bits2len.get_copy((src_mid_bits & 0x7FF) as usize)?;
+                    n = (v >> 8) as u8;
                     src_mid_bitpos -= n as i32;
                     src_mid_bits >>= n as u32;
                     src_mid += (7 - src_mid_bitpos) >> 3;
                     src_mid_bitpos &= 7;
                 }
             }
-            assert!(src <= src_mid, "{:?} > {:?}", src, src_mid);
-            assert!(src_mid <= src_end, "{:?} > {:?}", src_mid, src_end);
+            self.assert(src <= src_mid, "huffman src past mid")?;
+            self.assert(src_mid <= src_end, "huffman mid past end")?;
         }
         self.assert_eq(src, self.src_mid_org)?;
         self.assert_eq(src_end, src_mid)?;
@@ -185,10 +317,8 @@ pub struct HuffRange {
 }
 
 pub struct HuffRevLut {
-    // Mapping that maps a bit pattern to a code length.
-    pub bits2len: [u8; 2048],
-    // Mapping that maps a bit pattern to a symbol.
-    pub bits2sym: [u8; 2048],
+    // Mapping from an 11-bit pattern to (symbol in the low byte, code length in the high byte).
+    pub lut: [u16; 2048],
 }
 
 impl Core<'_> {
@@ -197,43 +327,63 @@ impl Core<'_> {
         let mut sym_lut = [0; 258];
         let bits2len = bytemuck::cast_slice_mut(&mut len_lut);
         let bits2sym = bytemuck::cast_slice_mut(&mut sym_lut);
-        let mut currslot = 0;
+        let mut currslot = 0usize;
         for i in 1..11u8 {
             #[allow(clippy::indexing_slicing)]
             let (start, cur) = (BASE_PREFIX[usize::from(i)], prefix_cur[usize::from(i)]);
-            let count = cur - start;
+            let count = cur.checked_sub(start).msg_of(&(cur, start))?;
             if count != 0 {
-                let stepsize = 1 << (11 - i);
-                let num_to_set = count << (11 - i);
-                assert!(currslot + num_to_set <= 2048);
+                let stepsize = 1usize << (11 - i);
+                let num_to_set = count
+                    .checked_mul(stepsize)
+                    .msg_of(&(count, stepsize))?;
+                let next_slot = currslot
+                    .checked_add(num_to_set)
+                    .msg_of(&(currslot, num_to_set))?;
+                self.assert_le(next_slot, 2048)?;
                 bits2len.slice_mut(currslot, Len(num_to_set))?.fill(i);
 
                 for j in 0..count {
-                    let dst = currslot + stepsize * j;
+                    let dst = currslot
+                        .checked_add(stepsize.checked_mul(j).msg_of(&(stepsize, j))?)
+                        .msg_of(&(currslot, j))?;
                     bits2sym
                         .slice_mut(dst, Len(stepsize))?
                         .fill(syms.get_copy(start + j)?)
                 }
-                currslot += num_to_set;
+                currslot = next_slot;
             }
         }
-        if prefix_cur[11] - BASE_PREFIX[11] != 0 {
-            let num_to_set = prefix_cur[11] - BASE_PREFIX[11];
+        let extra = prefix_cur[11]
+            .checked_sub(BASE_PREFIX[11])
+            .msg_of(&prefix_cur[11])?;
+        if extra != 0 {
+            let num_to_set = extra;
+            let next_slot = currslot
+                .checked_add(num_to_set)
+                .msg_of(&(currslot, num_to_set))?;
+            self.assert_le(next_slot, 2048)?;
             bits2len.slice_mut(currslot, Len(num_to_set))?.fill(11);
+            let sym_end = BASE_PREFIX[11]
+                .checked_add(num_to_set)
+                .msg_of(&num_to_set)?;
             let sym = syms
-                .get(BASE_PREFIX[11]..BASE_PREFIX[11] + num_to_set)
+                .get(BASE_PREFIX[11]..sym_end)
                 .msg_of(&(BASE_PREFIX[11], num_to_set))?;
             bits2sym
                 .slice_mut(currslot, Len(num_to_set))?
                 .copy_from_slice(sym);
-            currslot += num_to_set;
+            currslot = next_slot;
         }
 
         self.assert_eq(currslot, 2048)?;
-        Ok(HuffRevLut {
-            bits2len: reverse_lut(&len_lut),
-            bits2sym: reverse_lut(&sym_lut),
-        })
+        let lens = reverse_lut(&len_lut);
+        let syms = reverse_lut(&sym_lut);
+        let mut lut = [0u16; 2048];
+        for i in 0..2048 {
+            lut[i] = (lens[i] as u16) << 8 | syms[i] as u16;
+        }
+        Ok(HuffRevLut { lut })
     }
 }
 

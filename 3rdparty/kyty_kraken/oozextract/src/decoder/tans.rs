@@ -1,7 +1,7 @@
 use crate::decoder::bit_reader::{BitReader, BitReader2};
 use crate::decoder::pointer::Pointer;
 use crate::decoder::Core;
-use crate::ooz::error::{ErrorContext, Res, WithContext};
+use crate::ooz::error::{ErrorContext, Res, ResultBuilder, WithContext};
 
 #[derive(Default)]
 pub struct TansDecoder<const SRC: u8, const DST: u8> {
@@ -21,12 +21,7 @@ impl<const SRC: u8, const DST: u8> ErrorContext for TansDecoder<SRC, DST> {}
 
 impl<const SRC: u8, const DST: u8> TansDecoder<SRC, DST> {
     pub fn decode(&mut self, core: &mut Core) -> Res<()> {
-        assert!(
-            self.ptr_f <= self.ptr_b,
-            "{:?} > {:?}",
-            self.ptr_f,
-            self.ptr_b
-        );
+        self.assert(self.ptr_f <= self.ptr_b, "tans source pointers")?;
 
         let mut step = 0;
         while self.dst < self.dst_end {
@@ -44,13 +39,15 @@ impl<const SRC: u8, const DST: u8> TansDecoder<SRC, DST> {
             step = (step + 1) % 10;
         }
 
-        assert_eq!(
-            self.ptr_b + (self.bitpos_f >> 3) + (self.bitpos_b >> 3),
-            self.ptr_f
-        );
+        let ptr_check = self
+            .ptr_b
+            .index
+            .checked_add_signed((self.bitpos_f >> 3) as isize)
+            .and_then(|v| v.checked_add_signed((self.bitpos_b >> 3) as isize));
+        self.assert(ptr_check == Some(self.ptr_f.index), "tans source pointers")?;
 
         let states_or = self.state.iter().fold(0, |l, &r| l | r);
-        assert_eq!(states_or & !0xFF, 0, "{:X}", states_or);
+        self.assert_eq(states_or & !0xFF, 0)?;
 
         core.set_bytes(self.dst_end, &self.state.map(|s| s as u8))
             .at(self)?;
@@ -74,7 +71,7 @@ impl<const SRC: u8, const DST: u8> TansDecoder<SRC, DST> {
             bits_x,
             x,
             w,
-        } = &self.lut[self.state[i]];
+        } = self.lut.get(self.state[i]).msg_of(&self.state[i])?;
         core.set(self.dst, symbol).at(self)?;
         self.dst += 1;
         self.bitpos_f -= bits_x as i32;
@@ -96,7 +93,7 @@ impl<const SRC: u8, const DST: u8> TansDecoder<SRC, DST> {
             bits_x,
             x,
             w,
-        } = &self.lut[self.state[i]];
+        } = self.lut.get(self.state[i]).msg_of(&self.state[i])?;
         core.set(self.dst, symbol).at(self)?;
         self.dst += 1;
         self.bitpos_b -= bits_x as i32;
@@ -234,10 +231,13 @@ impl<const SRC: u8, const DST: u8> TansDecoder<SRC, DST> {
         if bits.read_bit_no_refill() {
             let q = bits.read_bits_no_refill(3);
             let num_symbols = bits.read_bits_no_refill(8) + 1;
-            assert!(num_symbols >= 2);
+            self.assert_le(2, num_symbols)?;
             let fluff = bits.read_fluff(num_symbols);
-            let total_rice_values = num_symbols as usize + fluff;
+            let total_rice_values = (num_symbols as usize)
+                .checked_add(fluff)
+                .msg_of(&(num_symbols, fluff))?;
             let mut rice = [0; 512 + 16];
+            self.assert_le(total_rice_values, rice.len())?;
 
             // another bit reader...
             let mut br2 = BitReader2 {
@@ -275,9 +275,13 @@ impl<const SRC: u8, const DST: u8> TansDecoder<SRC, DST> {
                 for _ in 0..ri.num {
                     bits.refill(core).at(self)?;
 
-                    let nextra = cur_rice_ptr[0] as i32 + q;
-                    cur_rice_ptr = &cur_rice_ptr[1..];
-                    assert!(nextra <= 15);
+                    let nextra = i32::from(
+                        *cur_rice_ptr.first().msg_of(&"tans rice value")?,
+                    ) + q;
+                    cur_rice_ptr = cur_rice_ptr
+                        .get(1..)
+                        .msg_of(&"tans rice cursor")?;
+                    self.assert_le(nextra, 15)?;
                     let mut v = bits.read_bits_no_refill_zero(nextra) + (1 << nextra) - (1 << q);
 
                     let average_div4 = average >> 2;
@@ -290,6 +294,10 @@ impl<const SRC: u8, const DST: u8> TansDecoder<SRC, DST> {
                     }
                     v += 1;
                     average += limit - average_div4;
+                    self.assert(
+                        !tanstable_a.is_empty() && !tanstable_b.is_empty(),
+                        "tans table overflow",
+                    )?;
                     tanstable_a[0] = symbol as u8;
                     tanstable_b[0] = ((symbol << 16) + v) as u32;
                     if v == 1 {
@@ -309,35 +317,43 @@ impl<const SRC: u8, const DST: u8> TansDecoder<SRC, DST> {
             Ok(tans_data)
         } else {
             let mut seen = [false; 256];
-            let l = 1 << l_bits;
+            let l: i32 = 1 << l_bits;
 
             let count = bits.read_bits_no_refill(3) + 1;
 
+            self.assert_le(1, l_bits)?;
             let bits_per_sym = l_bits.ilog2() + 1;
             let max_delta_bits = bits.read_bits_no_refill(bits_per_sym as i32);
 
-            assert_ne!(max_delta_bits, 0);
-            assert!(max_delta_bits <= l_bits);
+            self.assert_ne(max_delta_bits, 0)?;
+            self.assert_le(max_delta_bits, l_bits)?;
 
             let mut tanstable_a: &mut [u8] = &mut tans_data.a;
             let mut tanstable_b: &mut [u32] = &mut tans_data.b;
 
-            let mut weight = 0;
-            let mut total_weights = 0;
+            let mut weight: i32 = 0;
+            let mut total_weights: i32 = 0;
 
             for _ in 0..count {
                 bits.refill(core).at(self)?;
 
                 let sym = bits.read_bits_no_refill(8);
-                assert!(!seen[sym as usize], "{}", sym);
+                self.assert(
+                    sym >= 0 && sym < 256 && !seen[sym as usize],
+                    "tans symbol",
+                )?;
 
                 let delta = bits.read_bits_no_refill(max_delta_bits);
 
-                weight += delta;
+                weight = weight.checked_add(delta).msg_of(&(weight, delta))?;
 
-                assert_ne!(weight, 0);
+                self.assert_ne(weight, 0)?;
 
                 seen[sym as usize] = true;
+                self.assert(
+                    !tanstable_a.is_empty() && !tanstable_b.is_empty(),
+                    "tans table overflow",
+                )?;
                 if weight == 1 {
                     tanstable_a[0] = sym as u8;
                     tanstable_a = &mut tanstable_a[1..];
@@ -352,12 +368,16 @@ impl<const SRC: u8, const DST: u8> TansDecoder<SRC, DST> {
             bits.refill(core).at(self)?;
 
             let sym = bits.read_bits_no_refill(8);
-            assert!(!seen[sym as usize], "{}", sym);
+            self.assert(
+                sym >= 0 && sym < 256 && !seen[sym as usize],
+                "tans symbol",
+            )?;
 
-            assert!(l - total_weights >= weight);
-            assert!(l - total_weights > 1);
+            let remaining = l.checked_sub(total_weights).msg_of(&total_weights)?;
+            self.assert(remaining >= weight && remaining > 1, "tans weights")?;
+            self.assert(!tanstable_b.is_empty(), "tans table overflow")?;
 
-            tanstable_b[0] = ((sym << 16) + (l - total_weights)) as u32;
+            tanstable_b[0] = ((sym << 16) + remaining) as u32;
             tanstable_b = &mut tanstable_b[1..];
 
             let a_used = 256 - tanstable_a.len();

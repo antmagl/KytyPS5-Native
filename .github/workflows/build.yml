@@ -124,6 +124,11 @@ jobs:
           cargo --version
           echo "Qt6_DIR=$Qt6_DIR"
 
+      - name: Test the Kraken decoder
+        shell: bash
+        run: |
+          cargo test --manifest-path 3rdparty/kyty_kraken/wrapper/Cargo.toml --release
+
       # The runner's kernel headers (Ubuntu's linux-libc-dev) lag the kernels this is built for: the native GPU code
       # uses amdgpu / KFD interfaces of newer ones (kfd_ioctl.h 1.18 and later). Kernel 7.3's UAPI headers, put before
       # the system's, as the package's Arch build has them. Compile time only: on an older kernel a newer ioctl

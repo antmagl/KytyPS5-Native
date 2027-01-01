@@ -1,6 +1,6 @@
 use crate::decoder::pointer::Pointer;
 use crate::decoder::Core;
-use crate::ooz::error::{ErrorContext, Res, WithContext};
+use crate::ooz::error::{ErrorBuilder, ErrorContext, Res, WithContext};
 
 pub struct BitReader<const SRC: u8> {
     /// |p| holds the current u8 and |p_end| the end of the buffer.
@@ -23,7 +23,9 @@ pub struct BitReader2<const SRC: u8> {
 impl<const SRC: u8> BitReader<SRC> {
     /// Read more bytes to make sure we always have at least 24 bits in |bits|.
     pub fn refill(&mut self, source: &Core) -> Res<()> {
-        assert!(self.bitpos <= 24);
+        if self.bitpos > 24 {
+            Err(ErrorBuilder::default())?;
+        }
         while self.bitpos > 0 {
             if self.p < self.p_end {
                 self.bits |= (source.get_byte(self.p)? as u32) << self.bitpos;
@@ -37,7 +39,9 @@ impl<const SRC: u8> BitReader<SRC> {
     /// Read more bytes to make sure we always have at least 24 bits in |bits|,
     /// used when reading backwards.
     pub fn refill_backwards(&mut self, source: &Core) -> Res<()> {
-        assert!(self.bitpos <= 24);
+        if self.bitpos > 24 {
+            Err(ErrorBuilder::default())?;
+        }
         while self.bitpos > 0 {
             self.p -= 1;
             if self.p >= self.p_end {
@@ -171,7 +175,9 @@ impl<const SRC: u8> BitReader<SRC> {
     pub fn read_length(&mut self, source: &Core) -> Res<i32> {
         let mut n;
         n = self.leading_zeros();
-        assert!(n <= 12);
+        if n > 12 {
+            Err(ErrorBuilder::default())?;
+        }
         self.bitpos += n;
         self.bits <<= n;
         self.refill(source).at(self)?;
@@ -186,7 +192,9 @@ impl<const SRC: u8> BitReader<SRC> {
     /// Reads a length code, backwards.
     pub fn read_length_b(&mut self, source: &Core) -> Res<i32> {
         let mut n = self.leading_zeros();
-        assert!(n <= 12);
+        if n > 12 {
+            Err(ErrorBuilder::default())?;
+        }
         self.bitpos += n;
         self.bits <<= n;
         self.refill_backwards(source).at(self)?;
