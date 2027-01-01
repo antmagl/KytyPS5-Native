@@ -1,0 +1,57 @@
+#!/bin/sh
+# Terminal-only PS5 game runner for the locally built KytyPS5-Native tree.
+# Same arguments and shared config/saves/logs as kytyps5-run, but runs the emulator
+# and runner script installed under this checkout instead of the system package.
+#
+# Build and stage the local install first (see AGENTS.md); then:
+#   kytyps5-test "<game folder, .zar, .pkg or .fpkg>" [--keep-steam] [--console-language=<0-29>]
+# Point KYTYPS5_TEST_DIR at another install prefix to override the default.
+set -eu
+here=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
+repo=$(cd "$here/../.." && pwd)
+dir=${KYTYPS5_TEST_DIR:-$repo/_Build/linux-no-qt/install}
+emu=$dir/kyty_emulator
+run=$dir/kytyps5-run.sh
+
+if [ "${1:-}" = --setup-helix-dlss ]; then
+	shift
+	[ -x "$dir/kytyps5-setup-helix-dlss.sh" ] || {
+		echo "kytyps5-test: $dir/kytyps5-setup-helix-dlss.sh is missing; reinstall the local build (see AGENTS.md)" >&2
+		exit 1
+	}
+	exec "$dir/kytyps5-setup-helix-dlss.sh" "$@"
+fi
+
+[ -x "$emu" ] || {
+	echo "kytyps5-test: $emu is missing or not executable; build and install the local tree first (see AGENTS.md)" >&2
+	exit 1
+}
+[ -x "$run" ] || {
+	echo "kytyps5-test: $run is missing or not executable; install the local tree first (see AGENTS.md)" >&2
+	exit 1
+}
+
+# A connected DualSense: WirePlumber starts a new controller at 40% and its USB
+# mixer sits at 80%, far below a PS5. Kyty plays the controller's speaker on the
+# front channels of its 4-channel sink and the haptics on the rear ones, so the
+# two get their own levels (percent; KYTYPS5_DS_SPEAKER=off leaves all of it alone).
+ds_levels() {
+	speaker=${KYTYPS5_DS_SPEAKER:-50} haptics=${KYTYPS5_DS_HAPTICS:-90}
+	{ [ "$speaker" = off ] || [ "$haptics" = off ]; } && return 0
+	if command -v pactl >/dev/null; then
+		pactl list sinks short 2>/dev/null | while read -r _ name _; do
+			case $name in
+			*DualSense*) pactl set-sink-volume "$name" "$speaker%" "$speaker%" "$haptics%" "$haptics%" 2>/dev/null ;;
+			esac
+		done
+	fi
+	if command -v amixer >/dev/null; then
+		sed -n 's/^ *\([0-9][0-9]*\) .*DualSense.*/\1/p' /proc/asound/cards 2>/dev/null | while read -r card; do
+			amixer -q -c "$card" sset PCM 100% 2>/dev/null
+		done
+	fi
+	return 0
+}
+ds_levels
+
+exec "$run" "$@"
