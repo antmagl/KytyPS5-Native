@@ -1,6 +1,25 @@
 #![allow(clippy::missing_safety_doc)]
 use oozextract::Extractor;
 use std::cell::RefCell;
+use std::sync::OnceLock;
+
+/// `PKG_KRAKEN_FAST=1` (or true/on/yes) selects the optimized Kraken decoder paths.
+/// Unset or false/0 keeps the reference decoder. The value is read once per process.
+fn parse_fast_flag(value: &str) -> bool {
+    matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "on" | "yes"
+    )
+}
+
+fn fast_decoder_enabled() -> bool {
+    static FAST: OnceLock<bool> = OnceLock::new();
+    *FAST.get_or_init(|| {
+        std::env::var("PKG_KRAKEN_FAST")
+            .map(|value| parse_fast_flag(&value))
+            .unwrap_or(false)
+    })
+}
 
 /// Reused per thread: the Kraken decoder's scratch buffers are 3 x 256 KiB and were zeroed and
 /// allocated on every span before. The Oodle frame is also assembled in one reused vector.
@@ -45,7 +64,7 @@ pub unsafe extern "C" fn kyty_kraken_decode_pfs_chunk1(
     let out = std::slice::from_raw_parts_mut(out, uncompressed_len);
     SCRATCH.with(|cell| {
         let mut scratch = cell.borrow_mut();
-        match decode_chunk1(&mut scratch, payload, out, flags, stop_out) {
+        match decode_chunk1(&mut scratch, payload, out, flags, stop_out, fast_decoder_enabled()) {
             Ok(()) => 0,
             Err(code) => -code,
         }
@@ -58,6 +77,7 @@ fn decode_chunk1(
     out: &mut [u8],
     flags: i32,
     stop_out: usize,
+    fast: bool,
 ) -> Result<(), i32> {
     const CHUNK_MAX: usize = 0x20000;
     let d1 = out.len() - CHUNK_MAX;
@@ -80,7 +100,7 @@ fn decode_chunk1(
     } else {
         stop_out.clamp(CHUNK_MAX, out.len())
     };
-    scratch.extractor.set_fast_decoder(true);
+    scratch.extractor.set_fast_decoder(fast);
     match scratch
         .extractor
         .read_chunk_with_history_limited(stream, out, CHUNK_MAX, d1, valid)
@@ -138,7 +158,15 @@ pub unsafe extern "C" fn kyty_kraken_decode_pfs_block_limited(
     let out = std::slice::from_raw_parts_mut(out, uncompressed_len);
     SCRATCH.with(|cell| {
         let mut scratch = cell.borrow_mut();
-        match decode_block(&mut scratch, payload, out, flags, first_chunk_comp, stop_out, true) {
+        match decode_block(
+            &mut scratch,
+            payload,
+            out,
+            flags,
+            first_chunk_comp,
+            stop_out,
+            fast_decoder_enabled(),
+        ) {
             Ok(()) => 0,
             Err(code) => -code,
         }
@@ -568,6 +596,23 @@ mod tests {
         );
         assert_eq!(decoded, two_expected);
 
+        for fast in [false, true] {
+            let mut chunk1_out = two_expected.clone();
+            chunk1_out[0x20000..].fill(0x5A);
+            let mut scratch1 = Scratch::new();
+            assert_eq!(
+                decode_chunk1(
+                    &mut scratch1,
+                    &two_chunk[first_chunk_comp..],
+                    &mut chunk1_out,
+                    0x22,
+                    0,
+                    fast
+                ),
+                Ok(())
+            );
+            assert_eq!(chunk1_out, two_expected);
+        }
         let mut chunk1_out = two_expected.clone();
         chunk1_out[0x20000..].fill(0x5A);
         let rc = unsafe {
@@ -583,6 +628,16 @@ mod tests {
         };
         assert_eq!(rc, 0);
         assert_eq!(chunk1_out, two_expected);
+    }
+
+    #[test]
+    fn pkg_kraken_fast_switch_parsing() {
+        for value in ["1", "true", "TRUE", "on", "Yes", " 1 "] {
+            assert!(parse_fast_flag(value), "{value:?}");
+        }
+        for value in ["", "0", "false", "off", "no", "garbage"] {
+            assert!(!parse_fast_flag(value), "{value:?}");
+        }
     }
 
     #[test]
